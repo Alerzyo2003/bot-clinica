@@ -278,6 +278,34 @@ const PALABRAS_NO_NOMBRE = new Set([
   'secretaria', 'tengan', 'tienen', 'hay', 'queda', 'quedan', 'sale', 'cuesta',
 ]);
 
+// ¿Esto parece el nombre de una persona? Se usa en "¿para quién es?": si el
+// paciente escribe un nombre que no está entre las fichas del número, no es
+// que no se le haya entendido — es que esa persona no tiene ficha ahí.
+function pareceNombreDePersona(texto) {
+  const t = normalizar(texto).replace(/[^a-zñ\s]/gu, ' ').replace(/\s+/gu, ' ').trim();
+  if (!t) return false;
+  const partes = t.split(' ');
+  if (partes.length < 1 || partes.length > 4) return false;
+  return partes.every((w) => w.length >= 3 && !PALABRAS_NO_NOMBRE.has(w));
+}
+
+/**
+ * El RUT que el paciente escribió en medio de una frase, o null.
+ *
+ * No basta con que el dígito verificador calce: un celular chileno tiene los
+ * mismos 9 dígitos, y varios pasan la validación por azar — el 944117180 de
+ * una paciente real, sin ir más lejos. Así que además se exige que el mensaje
+ * diga "rut" (o run, carnet, cédula), o que venga escrito con guion o puntos.
+ */
+function rutDelTexto(texto) {
+  const t = String(texto || '');
+  const { rut } = extraerDatos(t);
+  if (!rut || !rutValido(rut)) return null;
+  const loNombra = /\b(rut|run|carnet|cedula|cédula)\b/iu.test(t);
+  const formateado = /\d[.\s-]\s*\d{3}[.\s-]?\d{3}\s*-\s*[\dkK]|\d{7,8}\s*-\s*[\dkK]/u.test(t);
+  return loNombra || formateado ? rut : null;
+}
+
 function loQueFalta(d) {
   const faltan = [];
   if (!d.nombre || !d.apellido) faltan.push('su nombre y apellido');
@@ -850,6 +878,22 @@ function pideOtroServicio(texto) {
   return SERVICIOS_QUE_NO_AGENDA.some((p) => t.includes(p));
 }
 
+// Preguntas por plata. OJO: nada de "cuanto" a secas, porque "cuanto demora",
+// "cuanto dura" y "cuanto se demoran en responder" NO son preguntas de precio.
+const PALABRAS_PRECIO = [
+  'precio', 'precios', 'valor de', 'valores', 'el valor', 'los valor',
+  'costo', 'costos', 'cuesta', 'cuestan', 'sale la', 'sale el', 'salen los',
+  'a cuanto', 'en cuanto sale', 'cuanto sale', 'cuanto vale', 'cuanto valen',
+  'cuanto cuesta', 'cuanto cuestan', 'cuanto cobran', 'cobran por',
+  'tarifa', 'arancel', 'presupuesto', 'cuanto seria', 'cuanto me saldria',
+  'es caro', 'mas barato', 'economico',
+];
+
+function pidePrecio(texto) {
+  const t = normalizar(texto);
+  return PALABRAS_PRECIO.some((pa) => t.includes(pa));
+}
+
 function pideHumano(texto) {
   const t = normalizar(texto);
   return PALABRAS_HUMANO.some((p) => t.includes(p));
@@ -1033,7 +1077,10 @@ function crearMenu({ supabase, enviar, avisarRecepcion, avisarAuditoria, pausarB
       p_phone: jid, p_tipo: tipo, p_detalle: detalle, p_texto: texto,
     }).catch((e) => console.error('⚠️ No se pudo anotar el evento:', e.message));
 
-  const leer = (jid) => rpc('bot_flujo_leer', { p_phone: jid, p_minutos: 30 });
+  // Cuánto se acuerda el bot de dónde iba una conversación. Los pacientes
+  // escriben desde el trabajo y se demoran: una hora es más realista que media.
+  const minutosFlujo = Number(cfg.minutosFlujo ?? 60);
+  const leer = (jid) => rpc('bot_flujo_leer', { p_phone: jid, p_minutos: minutosFlujo });
   const guardar = (jid, paso, datos = {}, intentos = 0) =>
     rpc('bot_flujo_guardar', { p_phone: jid, p_paso: paso, p_datos: datos, p_intentos: intentos });
   const borrar = (jid) => rpc('bot_flujo_borrar', { p_phone: jid });
@@ -1068,7 +1115,13 @@ function crearMenu({ supabase, enviar, avisarRecepcion, avisarAuditoria, pausarB
         return null;
       }
       const lista = fichas.map((f) => ({ nombre: f.nombre_corto, rut: f.rut }));
-      await guardar(ctx.jid, 'quien', { ...datos, proposito, fichas: lista });
+      await guardar(ctx.jid, 'quien', {
+        ...datos, proposito, fichas: lista,
+        // Las etiquetas DE ESTE paso. Sin esto hereda las del paso anterior
+        // (las horas), y el nombre que escribe el paciente se compara contra
+        // "17:00 Dr. Morgado" en vez de contra las fichas.
+        etiquetas: lista.map((f) => f.nombre),
+      });
       await enviar(sock, ctx.jid,
         'En este número tengo varias fichas. ¿Para quién es?\n\n' +
         listar(lista.map((f) => f.nombre)) +
@@ -1827,6 +1880,19 @@ function crearMenu({ supabase, enviar, avisarRecepcion, avisarAuditoria, pausarB
   async function manejar(sock, ctx, texto) {
     const { jid } = ctx;
     const estado = await leer(jid);
+
+    // Se demoró más de la cuenta y el bot ya no sabe dónde iba. Hay que
+    // DECÍRSELO: si solo se le muestra el menú, su "3" parece ignorado, lo
+    // repite, y ese 3 cae en otra opción distinta del menú.
+    if (estado?.vencido) {
+      await borrar(jid);
+      await anotar(jid, 'flujo_vencido', `${estado.minutos} min en el paso ${estado.paso_anterior}`, texto);
+      await enviar(sock, jid,
+        'Pasó un rato y perdí el hilo de lo que estábamos viendo 😅 ' +
+        'Empecemos de nuevo, va a ser más rápido.');
+      return mostrarMenu(sock, ctx);
+    }
+
     const paso = estado?.paso || null;
     const datos = estado?.datos || {};
     const op = opcionElegida(texto);
@@ -1834,6 +1900,32 @@ function crearMenu({ supabase, enviar, avisarRecepcion, avisarAuditoria, pausarB
     // Pide algo que el bot no agenda: lo ve una persona, no se le ofrece otra cosa
     if (op === null && pideOtroServicio(texto)) {
       return derivar(sock, ctx, 'Pidió un servicio que el bot no agenda', texto);
+    }
+
+    // Pregunta por plata. La politica de la clinica es clara: solo se dan los
+    // valores establecidos (el bono PAD de Fonasa); el resto lo fija el
+    // profesional despues de evaluar, y esa evaluacion es gratis. Antes esto se
+    // derivaba a recepcion y el paciente quedaba esperando sin respuesta.
+    if (op === null && pidePrecio(texto)) {
+      // Si ya se lo explicamos y vuelve a insistir, quiere un numero y eso lo
+      // tiene que dar una persona. Repetirle lo mismo seria darle vueltas.
+      if (datos.precio_explicado) {
+        return derivar(sock, ctx, 'Insiste en saber el valor', texto);
+      }
+      await anotar(jid, 'pregunta_precio', paso || 'sin flujo', texto);
+      await enviar(sock, jid,
+        'Los valores dependen de lo que necesite cada paciente, así que se los '
+        + 'entrega el profesional una vez que la revisa.\n\n'
+        + 'La evaluación *no tiene costo* y en esa misma hora le pasan el '
+        + 'presupuesto, sin compromiso.');
+      if (!paso || paso === 'menu') {
+        return pasoEspecialidades(sock, ctx, { ...datos, precio_explicado: true });
+      }
+      // Va a la mitad de algo: no se le mueve el paso, solo se deja la marca
+      // para no explicarle dos veces lo mismo.
+      await guardar(jid, paso, { ...datos, precio_explicado: true });
+      await enviar(sock, jid, '¿Seguimos con su hora? Puede responder con el número de arriba 😊');
+      return true;
     }
 
     // Está llegando o va atrasado: no hay nada que agendar, hay que avisar YA
@@ -1896,6 +1988,7 @@ function crearMenu({ supabase, enviar, avisarRecepcion, avisarAuditoria, pausarB
       await guardar(jid, 'hora', {
         especialidad: 'General', urgencia: true,
         horas: urgentes, ultima_fecha: urgentes.at(-1).fecha,
+        etiquetas: urgentes.map(etiquetaHora),
       });
       await enviar(sock, jid,
         saludo + '\n\nY le puedo dejar una hora de evaluación tomada ahora mismo, para que no ' +
@@ -1968,7 +2061,10 @@ function crearMenu({ supabase, enviar, avisarRecepcion, avisarAuditoria, pausarB
         }
 
         if (lista.length > 1) {
-          await guardar(jid, 'confirmar_cual', { citas: lista });
+          await guardar(jid, 'confirmar_cual', {
+            citas: lista,
+            etiquetas: lista.map((c) => `${c.etiqueta} — ${c.profesional} (${c.paciente})`),
+          });
           await enviar(sock, jid,
             'Tiene más de una hora en los próximos días. ¿Cuál confirma?\n\n' +
             listar(lista.map((c) => `${c.etiqueta} — ${c.profesional} (${c.paciente})`)) + PIE_VOLVER);
@@ -2062,6 +2158,49 @@ function crearMenu({ supabase, enviar, avisarRecepcion, avisarAuditoria, pausarB
         return datos.del_dia
           ? pasoHorasDelDia(sock, ctx, datos, datos.pagina || 0)
           : pasoHoras(sock, ctx, datos);
+      }
+
+      // El paciente escribió su RUT en medio de otra cosa. Pasó de verdad:
+      // "yo me estoy atendiendo con el rut 23.701.198-8" y el bot respondió
+      // "Perdón, no entendí". Si viene un RUT válido, hay que usarlo.
+      //
+      // Es seguro hacerlo: la base exige que esa ficha esté asociada a ESTE
+      // número. Si el RUT es de otra persona, no entrega nada y se deriva.
+      if (paso !== 'datos' && paso !== 'quien') {
+        const rutEscrito = rutDelTexto(texto);
+        if (rutEscrito) {
+          const quien = await rpc('bot_resolver_paciente', {
+            p_telefono: ctx.telefono, p_rut: rutEscrito,
+          }).catch(() => null);
+
+          if (quien?.ok) {
+            console.log(`🪪 Se identificó con su RUT: ${quien.nombre}`);
+            await anotar(jid, 'rut_en_texto', quien.nombre, texto);
+            await enviar(sock, jid, `Gracias${saludoCon(quien.nombre)}, ya la ubiqué 😊`);
+            return manejar(sock, ctx, '0');
+          }
+          if (quien?.rut_ajeno) {
+            await anotar(jid, 'rut_de_otro', 'RUT registrado con otro número', texto);
+            await derivar(sock, ctx,
+              'Escribió un RUT que está registrado con otro número de WhatsApp', texto);
+            return true;
+          }
+          // RUT válido pero sin ficha: se lo decimos en vez de callar
+          await anotar(jid, 'rut_sin_ficha', rutEscrito, texto);
+          await enviar(sock, jid,
+            'No encuentro una ficha con ese RUT en este número. ' +
+            'Le aviso al equipo para que la ayuden.');
+          await derivar(sock, ctx, 'Dio un RUT sin ficha asociada a este número', texto);
+          return true;
+        }
+      }
+
+      // En "¿para quién es?", un nombre que no está entre las fichas del
+      // número no es un "no entendí": es alguien que no tiene ficha aquí.
+      // Antes el paciente recibía "Perdón, no entendí" y quedaba atascado.
+      if (paso === 'quien' && pareceNombreDePersona(texto)) {
+        console.log(`🙋 "${texto}" no está entre las fichas de este número.`);
+        return manejar(sock, ctx, '9');
       }
 
       // En "¿con quién?", puede estar escribiendo el segundo nombre o el
@@ -2464,10 +2603,12 @@ function crearMenu({ supabase, enviar, avisarRecepcion, avisarAuditoria, pausarB
 
 module.exports = {
   crearMenu, extraerDatos, opcionElegida, enHorario, cuandoRespondemos, proximaApertura,
+  MENU_PRINCIPAL,
   // para las pruebas
   opcionPorTexto, etiquetasDelPaso, extrasDelPaso, respuestaSiNo, esDespedida,
-  primerNombre, saludoCon,
+  primerNombre, saludoCon, pareceNombreDePersona, rutDelTexto,
   rutValido, rutConGuion, buscarFecha, loQueFalta,
   horasPedidas, opcionPorHora,
   esConfirmacion, esNegativa, esUrgencia, vieneLlegando, pideOtroServicio, pideHumano,
+  pidePrecio,
 };

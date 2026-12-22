@@ -8,6 +8,33 @@
 
 require('dotenv').config();
 
+// ── Silencia el ruido de cifrado de Baileys ─────────────────────────────────
+// Cuando un contacto reinstala WhatsApp o cambia de teléfono, la librería de
+// cifrado renegocia la sesión y escribe en consola "Closing open session..."
+// seguido de un volcado del objeto de sesión, que incluye CLAVES PRIVADAS.
+// Es inofensivo para el bot, pero ensucia el log y no es algo que uno quiera
+// pegado en un chat ni guardado en un archivo. Se filtra solo eso.
+{
+  const logReal = console.log.bind(console);
+  let silenciados = 0;
+  console.log = (...args) => {
+    const primero = typeof args[0] === 'string' ? args[0] : '';
+    if (/^Closing (open )?session/u.test(primero)) {
+      silenciados += 1;
+      if (silenciados === 1 || silenciados % 50 === 0) {
+        logReal(`🔐 Renegociación de cifrado con un contacto (${silenciados} en total). Normal.`);
+      }
+      return;
+    }
+    // El volcado del objeto viene en una llamada aparte, sin texto
+    if (!primero && args.length === 1 && args[0] && typeof args[0] === 'object'
+        && args[0].currentRatchet && args[0].indexInfo) {
+      return;
+    }
+    logReal(...args);
+  };
+}
+
 const {
   default: makeWASocket,
   useMultiFileAuthState,
@@ -18,7 +45,7 @@ const Anthropic = require('@anthropic-ai/sdk');
 const { createClient } = require('@supabase/supabase-js');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
-const { crearMenu, enHorario: enHorarioClinica, cuandoRespondemos } = require('./menu.js');
+const { crearMenu, enHorario: enHorarioClinica, cuandoRespondemos, MENU_PRINCIPAL } = require('./menu.js');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -30,11 +57,19 @@ const CFG = {
   maxTokens: 320,            // la salida cuesta 5x la entrada: respuestas cortas
   debounceMs: 6000,          // junta mensajes en ráfaga del mismo paciente
   // Margen para que recepción conteste primero. Ponlo en 0 mientras pruebas.
-  esperaRecepcionMs: Number(process.env.ESPERA_RECEPCION_MIN ?? 5) * 60 * 1000,
+  // Cuánto espera a que conteste recepción antes de responder él. Se puede
+  // poner en segundos (ESPERA_RECEPCION_SEG=90) cuando hace falta menos de un
+  // minuto; si está, manda sobre los minutos. En 0 responde de inmediato.
+  esperaRecepcionMs: process.env.ESPERA_RECEPCION_SEG
+    ? Number(process.env.ESPERA_RECEPCION_SEG) * 1000
+    : Number(process.env.ESPERA_RECEPCION_MIN ?? 5) * 60 * 1000,
   conversacionVivaMs: 30 * 60 * 1000, // si el bot ya venía atendiendo, no espera de nuevo
   // Minutos que el bot se calla si contesta recepción. Bájalo a 2 para probar.
   pausaHumanoMin: Number(process.env.PAUSA_HUMANO_MIN ?? 45),
-  maxMsgsPorHora: 25,        // tope anti-abuso por contacto
+  // Tope anti-abuso por contacto y por hora. Pasado el tope, el bot deja de
+  // responderle a ESE número y le avisa a recepción. No es un tope de gasto:
+  // el de plata es TOPE_DIARIO_USD.
+  maxMsgsPorHora: Number(process.env.MAX_MSGS_POR_HORA ?? 25),
   // Numeros exentos del tope por hora, separados por coma. Para probar sin
   // quedar bloqueado. Ej: SIN_TOPE=56937540800,56966467641
   // Importar el historial que WhatsApp sincroniza al vincular. Se enciende una
@@ -86,6 +121,11 @@ const CFG = {
   // Teléfono de urgencias DE LA CLÍNICA, para dolor fuerte fuera de horario.
   // Si se deja vacío, el bot no menciona ningún número ni deriva a nadie.
   telefonoUrgencias: process.env.TELEFONO_URGENCIAS || '',
+  // Cuánto se acuerda el bot de dónde iba una conversación, en minutos
+  minutosFlujo: Number(process.env.MINUTOS_FLUJO ?? 60),
+  // Números a los que el bot nunca responde: proveedores, bancos, otros bots
+  noAtender: (process.env.NO_ATENDER || '').split(',')
+    .map((x) => x.replace(/\D/gu, '')).filter(Boolean),
   horarioTexto: 'Lunes a viernes de 08:30 a 19:30 y sábados de 08:30 a 18:00. Domingo cerrado.',
 };
 
@@ -115,6 +155,7 @@ const procesados = new Set();        // ids de mensajes ya vistos
 const enviadosPorBot = new Set();    // ids de mensajes que envió ESTE bot
 const buffers = new Map();           // debounce por contacto
 const contador = new Map();          // rate limit por contacto
+const avisadosBotAjeno = new Map();  // para avisar una sola vez por número
 const enProceso = new Set();
 const gruposVistos = new Set();   // solo para loguear el JID de un grupo nuevo una vez
 const avisadosHist = new Set();   // en modo 'solo', un aviso por contacto, no por mensaje         // evita respuestas paralelas al mismo chat
@@ -309,6 +350,23 @@ const TOOLS = [
 // una conversación por su número, ni para liberarla ni para revisar nada.
 const telefonoDe = new Map();
 
+// El jid @lid no dice cuál es el número. Ese dato solo llega en el mensaje, en
+// memoria, y antes se guardaba únicamente al pausar: un número que nunca se
+// pausó quedaba sin forma de ser encontrado por teléfono, y "bot libre" o
+// "bot responder" no lo hallaban aunque existiera. Se anota apenas se sabe.
+const telefonoAnotado = new Set();
+async function anotarTelefono(jid, telefono) {
+  if (!jid || !telefono || telefonoAnotado.has(jid)) return;
+  telefonoAnotado.add(jid);
+  try {
+    await supabase.from('whatsapp_sessions')
+      .upsert({ phone: jid, telefono, updated_at: new Date().toISOString() });
+  } catch (err) {
+    telefonoAnotado.delete(jid);   // que lo reintente con el proximo mensaje
+    console.error('⚠️ No se pudo anotar el teléfono:', err.message);
+  }
+}
+
 async function pausarBot(jid, minutos) {
   const hasta = new Date(Date.now() + minutos * 60_000).toISOString();
   await supabase.from('whatsapp_sessions').upsert({
@@ -498,16 +556,8 @@ async function ejecutarTool(sock, nombre, input, ctx) {
 
 // Los recordatorios automáticos salen del mismo número que el bot. Se
 // reconocen por su texto para no confundirlos con recepción atendiendo.
-const SENAS_RECORDATORIO = [
-  /recordar tu cita/i,
-  /confirma tu asistencia/i,
-  /recordatorio de (tu |su )?(cita|hora)/i,
-  /agendar\.clinicadignidad\.cl\/confirmar/i,
-];
-
-function esRecordatorio(texto) {
-  return SENAS_RECORDATORIO.some((re) => re.test(String(texto || '')));
-}
+// Reconoce los mensajes que salen de la app de la clínica (ver ese archivo)
+const { esRecordatorio, esBotAjeno } = require('./mensajes-clinica.js');
 
 // Todos los grupos configurados, para reconocer sus mensajes y sus comandos
 function jidsPropios() {
@@ -516,15 +566,52 @@ function jidsPropios() {
 
 // Manda el aviso a uno o varios canales. Si dos canales apuntan al mismo
 // grupo, el mensaje se envia UNA sola vez.
+// OJO: supabase.rpc() y .insert() son "thenables", NO promesas: tienen .then
+// pero NO tienen .catch. Un .catch() pegado directamente revienta con
+// "catch is not a function". Por eso todo pasa por estos dos helpers.
+async function anotarEvento(phone, tipo, detalle, texto) {
+  try {
+    await supabase.rpc('bot_registrar_evento', {
+      p_phone: phone,
+      p_tipo: tipo,
+      p_detalle: detalle ? String(detalle).slice(0, 200) : null,
+      p_texto: texto ? String(texto).slice(0, 300) : null,
+    });
+  } catch (e) {
+    console.error(`⚠️ No se pudo anotar el evento ${tipo}:`, e.message);
+  }
+}
+
+// Deja el mensaje en el historial aunque el bot no lo vaya a contestar.
+// Los mensajes que llegan mientras recepción tiene el chat son justo los que
+// hay que revisar después: son las preguntas que el bot todavía no resuelve.
+async function anotarEntrante(jid, texto) {
+  await supabase.from('whatsapp_messages')
+    .insert({ phone: jid, role: 'user', content: texto })
+    .then(({ error }) => { if (error) console.error('⚠️ No se guardó el mensaje:', error.message); })
+    .catch((e) => console.error('⚠️ No se guardó el mensaje:', e.message));
+}
+
 async function avisarVarios(sock, canales, texto) {
   const destinos = new Set(canales.map((c) => CFG.jids[c]).filter(Boolean));
+  let llegaron = 0;
   for (const jid of destinos) {
     try {
       const r = await sock.sendMessage(jid, { text: texto });
       if (r?.key?.id) recordar(enviadosPorBot, r.key.id);
+      llegaron += 1;
     } catch (err) {
       console.error(`❌ No se pudo avisar a ${jid}:`, err.message);
     }
+  }
+
+  // Si no llegó a NINGÚN grupo, hay alguien esperando que nadie va a atender.
+  // Queda anotado para que salga en el reporte diario, porque la consola no
+  // la está mirando nadie a las 3 de la tarde.
+  if (destinos.size && !llegaron) {
+    console.error('🚨 El aviso no llegó a ningún grupo. Puede haber un paciente esperando.');
+    await anotarEvento('sistema', 'aviso_perdido',
+      `no llegó a ningún grupo (${[...destinos].join(', ')})`, texto);
   }
 }
 
@@ -962,6 +1049,105 @@ async function comandoRecepcion(sock, cmd, jidOrigen) {
     }
     return;
   }
+  // "bot responder 56912345678" le escribe primero al paciente: le pide
+  // disculpas y le deja el menú puesto. Es para los que escribieron mientras el
+  // bot estaba caído: la ventana de rescate son 10 minutos, y a los más viejos
+  // el bot no les contesta solo (un menú llegando 2 horas tarde confunde más
+  // que ayudar). Acepta varios números separados por coma o espacio.
+  const responder = /^\/?bot\s+responder\s+(.+)$/.exec(cmd);
+  if (responder) {
+    // Se valida el largo en vez de aceptar cualquier cosa con dígitos. Dos
+    // números separados por espacio se pegan en uno solo de 22 dígitos: así se
+    // cae con un aviso claro, y no le escribe a un número inventado.
+    const crudos = (responder[1].match(/[\d+][\d\s+-]*/gu) || [])
+      .map((n) => n.replace(/\D/gu, ''))
+      .filter(Boolean);
+    const numeros = [];
+    const malos = [];
+    for (const n of crudos) {
+      if (/^9\d{8}$/u.test(n)) numeros.push(`56${n}`);        // lo escribió sin el 56
+      else if (n.length >= 10 && n.length <= 13) numeros.push(n);
+      else malos.push(n);
+    }
+    const unicos = [...new Set(numeros)];
+    if (malos.length) {
+      await avisarSistema(sock,
+        `⚠️ No entendí ${malos.length === 1 ? 'este número' : 'estos números'}: ${malos.join(', ')}\n` +
+        'Sepárelos con coma: bot responder 56912345678, 56987654321');
+      return;
+    }
+    if (!unicos.length) {
+      await avisarSistema(sock, 'ℹ️ Uso: bot responder 56912345678');
+      return;
+    }
+    for (const numero of unicos) {
+      // El paciente puede estar guardado con un jid @lid, porque WhatsApp ya no
+      // siempre entrega el teléfono. Si lo tenemos, se usa ese: así el menú, la
+      // pausa y el paso quedan colgando del MISMO jid con el que va a contestar.
+      // Si no, se manda al número y su respuesta entra como conversación nueva.
+      let jid = null;
+      try {
+        const { data } = await supabase.from('whatsapp_sessions')
+          .select('phone').eq('telefono', numero).limit(1);
+        if (data?.[0]?.phone) jid = data[0].phone;
+      } catch (_) { /* se resuelve abajo */ }
+      // Si no está en la base, se le pregunta a WhatsApp cuál es su jid. Sin
+      // esto el menú se mandaba a <numero>@s.whatsapp.net y el paso quedaba
+      // guardado ahí, pero la respuesta del paciente entra por su @lid: el
+      // "1" caía en una conversación sin paso y volvía a salir el menú.
+      if (!jid) {
+        // onWhatsApp NO sirve para esto: en baileys 7.1.1 devuelve {jid, exists}
+        // sin el lid. El mapeo número→lid lo tiene el propio Baileys aquí.
+        try {
+          const lid = await sock.signalRepository?.lidMapping
+            ?.getLIDForPN(`${numero}@s.whatsapp.net`);
+          if (lid) jid = lid;
+        } catch (err) {
+          console.error(`⚠️ lidMapping ${numero}:`, err.message);
+        }
+      }
+      // Último recurso: si nunca ha escrito, no hay lid que buscar y el número
+      // sirve igual para abrir la conversación.
+      if (!jid) {
+        try {
+          const r = await sock.onWhatsApp(`${numero}@s.whatsapp.net`);
+          const hit = Array.isArray(r) ? r[0] : null;
+          if (hit && hit.exists === false) {
+            await avisarSistema(sock, `⚠️ +${numero} no tiene WhatsApp.`);
+            continue;
+          }
+          jid = hit?.jid || `${numero}@s.whatsapp.net`;
+        } catch (err) {
+          console.error(`⚠️ onWhatsApp ${numero}:`, err.message);
+          jid = `${numero}@s.whatsapp.net`;
+        }
+      }
+
+      try {
+        // Sin esto el bot manda el menú y después ignora la respuesta, porque la
+        // conversación sigue pausada. Pasó antes y es difícil de ver.
+        await supabase.rpc('bot_liberar', { p_telefono: numero });
+
+        await enviarAlPaciente(sock, jid,
+          'Disculpe la demora 🙏 Tuvimos un problema técnico y su mensaje no me llegó a tiempo.\n\n' +
+          MENU_PRINCIPAL);
+
+        // Queda parado en el menú, para que su "1" se lea como opción del menú
+        // y no como texto suelto que terminaría derivado a recepción.
+        await supabase.rpc('bot_flujo_guardar',
+          { p_phone: jid, p_paso: 'menu', p_datos: {}, p_intentos: 0 });
+
+        await anotarEvento(jid, 'respuesta_manual', `bot responder · ${numero}`, null);
+        await avisarSistema(sock, `✅ Le escribí a +${numero}. Quedó en el menú esperando que elija.`);
+        console.log(`✉️ bot responder ${numero} → ${jid}`);
+      } catch (err) {
+        await avisarSistema(sock, `⚠️ No pude escribirle a +${numero}: ${err.message}`);
+        console.error(`⚠️ bot responder ${numero}:`, err.message);
+      }
+    }
+    return;
+  }
+
   // "bot libre 56912345678" le quita la pausa a una conversación.
   // "bot libre" solo, se las quita a todas.
   const libre = /^\/?bot\s+libre\s*(.*)$/.exec(cmd);
@@ -988,12 +1174,14 @@ async function comandoRecepcion(sock, cmd, jidOrigen) {
     return;
   }
 
-  if (/(off|apagar)/.test(cmd)) {
+  // Anclados a propósito: "responder" contiene "on", y sin los anclas lo único
+  // que evitaba que "bot responder" prendiera el bot era el orden de las ramas.
+  if (/^\/?bot\s+(off|apagar)$/u.test(cmd)) {
     botEncendido = false;
     await escribirFlag('encendido', 'no');
     await avisarSistema(sock, '🔌 Bot APAGADO. No va a responder a ningún paciente hasta que manden "bot on".');
     console.log('🔌 Apagado por recepción.');
-  } else if (/(on|prender)/.test(cmd)) {
+  } else if (/^\/?bot\s+(on|prender)$/u.test(cmd)) {
     botEncendido = true;
     await escribirFlag('encendido', 'si');
     avisoTopeEnviado = false;
@@ -1179,6 +1367,7 @@ async function responder(sock, ctx, textoCombinado) {
     .maybeSingle();
   if (ses?.bot_paused_until && new Date(ses.bot_paused_until) > new Date()) {
     console.log(`⏭️ ${telefono || jid}: recepción tomó el chat durante la espera.`);
+    await anotarEntrante(jid, textoCombinado);
     return;
   }
 
@@ -1461,6 +1650,20 @@ async function transcribir(msg, jid) {
 // ───────────────────────────────── Conexión ──────────────────────────────────
 
 let reconectando = false;
+let timersReporte = false;   // los temporizadores del reporte se arman una sola vez
+
+// Al reconectar se creaba un socket nuevo SIN cerrar el anterior. El viejo
+// quedaba vivo, con su websocket, sus listeners y sus keepalives, usando la
+// MISMA sesión de WhatsApp: dos conexiones peleando por la misma sesión se
+// cierran entre ellas, y eso da 428 una y otra vez, cada vez más seguido.
+async function cerrarSocket(s) {
+  if (!s) return;
+  for (const ev of ['creds.update', 'connection.update', 'messages.upsert',
+                    'messaging-history.set']) {
+    try { s.ev.removeAllListeners(ev); } catch (_) { /* da lo mismo */ }
+  }
+  try { await s.end(undefined); } catch (_) { /* ya estaba cerrado */ }
+}
 
 async function startBot() {
   const { state, saveCreds } = await useMultiFileAuthState('auth_info');
@@ -1551,6 +1754,40 @@ async function startBot() {
         } catch (e) {
           console.error('⚠️ No se pudo leer el estado:', e.message);
         }
+
+        // Los grupos del .env tienen que ser grupos en los que ESTE número
+        // esté dentro. Al cambiar de número es el error más fácil de cometer:
+        // el bot sigue atendiendo, pero cada aviso a recepción se pierde y
+        // nadie se entera. Hay que verlo al arrancar, no cuando falte un
+        // paciente sin atender.
+        try {
+          const configurados = Object.entries(CFG.jids)
+            .filter(([, jid]) => jid)
+            .map(([canal, jid]) => ({ canal, jid }));
+          if (!configurados.length) {
+            console.error('⚠️ No hay ningún grupo configurado: los avisos a recepción NO van a llegar a ninguna parte.');
+          } else {
+            const grupos = await sock.groupFetchAllParticipating();
+            const faltan = configurados.filter(({ jid }) => !grupos[jid]);
+            const unicos = [...new Set(configurados.map((c) => c.jid))];
+            if (faltan.length) {
+              console.error('');
+              console.error('🚨 ESTE NÚMERO NO ESTÁ EN ESTOS GRUPOS:');
+              for (const { canal, jid } of faltan) {
+                console.error(`   ${canal.padEnd(9)} ${jid}`);
+              }
+              console.error('   Los avisos a recepción se van a perder en silencio.');
+              console.error('   Agrega este número a esos grupos, o corre "bot grupos"');
+              console.error('   desde un grupo donde sí esté para ver los ID correctos.');
+              console.error('');
+            } else {
+              const nombres = unicos.map((j) => grupos[j]?.subject || j).join(' · ');
+              console.log(`📣 Avisos hacia ${unicos.length} grupo(s): ${nombres}`);
+            }
+          }
+        } catch (e) {
+          console.error('⚠️ No se pudieron revisar los grupos:', e.message);
+        }
       })();
     }
     if (connection === 'close') {
@@ -1563,7 +1800,10 @@ async function startBot() {
       reconectando = true;
       console.log(`⚠️ Conexión cerrada (${code}). Reintentando en 5s...`);
       avisarCaida(sock, `⚠️ El bot perdió la conexión con WhatsApp (código ${code}). Está reintentando. Si no vuelve en unos minutos, hay que revisarlo.`).catch(() => {});
-      setTimeout(() => startBot().catch((e) => console.error('❌ Falló la reconexión:', e.message)), 5000);
+      // Primero se entierra el socket viejo y recién después se levanta otro.
+      cerrarSocket(sock).finally(() => {
+        setTimeout(() => startBot().catch((e) => console.error('❌ Falló la reconexión:', e.message)), 5000);
+      });
     }
   });
 
@@ -1592,8 +1832,14 @@ async function startBot() {
         console.error('⚠️ Reporte diario:', err.message);
       }
     };
-    setInterval(revisar, 5 * 60 * 1000);
-    setTimeout(revisar, 30 * 1000);
+    // Estaban dentro de startBot sin guardia: cada reconexión agregaba otro
+    // setInterval, y tras varias caídas el reporte diario se revisaba (y podía
+    // mandarse) varias veces. Se arman una sola vez en toda la corrida.
+    if (!timersReporte) {
+      timersReporte = true;
+      setInterval(revisar, 5 * 60 * 1000);
+      setTimeout(revisar, 30 * 1000);
+    }
   }
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
@@ -1614,7 +1860,10 @@ async function startBot() {
         const ts = rawTs > 1e12 ? rawTs : rawTs * 1000;
 
         const { jid, telefono } = datosContacto(msg);
-        if (telefono) telefonoDe.set(jid, telefono);
+        if (telefono) {
+          telefonoDe.set(jid, telefono);
+          await anotarTelefono(jid, telefono);
+        }
         if (!jid || jid.endsWith('@newsletter') || jid === 'status@broadcast') continue;
 
         // Comandos desde cualquiera de los grupos de avisos (/bot off, /bot on, /bot estado)
@@ -1623,7 +1872,7 @@ async function startBot() {
             msg.message.conversation ||
             msg.message.extendedTextMessage?.text || ''
           ).trim().toLowerCase();
-          if (/^\/?bot\s+(off|on|estado|apagar|prender|grupos|gasto|duraciones?|reporte(\s+semana)?|libre(\s+[\d+\s-]+)?)$/.test(cmd)) {
+          if (/^\/?bot\s+(off|on|estado|apagar|prender|grupos|gasto|duraciones?|reporte(\s+semana)?|libre(\s+[\d+\s-]+)?|responder\s+[\d+\s,-]+)$/.test(cmd)) {
             await comandoRecepcion(sock, cmd, jid);
           }
           continue;
@@ -1673,18 +1922,31 @@ async function startBot() {
         // tiene que reconocer las respuestas que lleguen.
         if (msg.key.fromMe) {
           if (!texto) continue;
+
+          // Queda guardado lo que sale de la clínica, sea de recepción o de la
+          // app. Sin esto, cuando un chat aparece pausado no hay forma de saber
+          // QUÉ lo pausó: si una persona contestando o una plantilla que
+          // todavía no reconocemos. Eso ya costó un diagnóstico a ciegas.
+          await supabase.from('whatsapp_messages')
+            .insert({ phone: jid, role: 'assistant', content: texto })
+            .then(({ error }) => { if (error) console.error('⚠️ No se guardó:', error.message); })
+            .catch(() => {});
+
           if (esRecordatorio(texto)) {
             try {
               await supabase.rpc('bot_marcar_recordatorio', { p_phone: jid });
             } catch (err) {
               console.error('⚠️ No se pudo anotar el recordatorio:', err.message);
             }
-            console.log(`📣 Recordatorio enviado a ${telefono || jid} (no pausa al bot).`);
+            console.log(`📣 Mensaje automático de la clínica a ${telefono || jid} (no pausa al bot).`);
             continue;
           }
           if (botEncendido) {
             await pausarBot(jid, CFG.pausaHumanoMin);
             console.log(`⏸️ Pausado ${CFG.pausaHumanoMin} min para ${telefono || jid} (contestó recepción).`);
+            // Para poder revisar después si de verdad era una persona
+            await anotarEvento(jid, 'pausa_por_saliente',
+              `${CFG.pausaHumanoMin} min · ${telefono || jid}`, texto);
           }
           continue;
         }
@@ -1753,6 +2015,30 @@ async function startBot() {
         if (!texto) continue;
         if (texto.length > 1500) texto = texto.slice(0, 1500);
 
+        // ── ¿Es el bot de otra empresa? ──
+        // Se guarda el mensaje pero NO se contesta: si no, los dos bots se
+        // quedan hablando solos. Recepción recibe un aviso una vez, para que
+        // pueda agregar el número a NO_ATENDER si se repite.
+        if (CFG.noAtender.includes(String(telefono || '').replace(/\D/gu, ''))) {
+          console.log(`🤖 ${telefono || jid}: en la lista NO_ATENDER, no se le responde.`);
+          continue;
+        }
+        if (esBotAjeno(texto)) {
+          console.log(`🤖 ${telefono || jid}: parece el bot de otra empresa, no se le responde.`);
+          if (!avisadosBotAjeno.has(jid)) {
+            recordar(avisadosBotAjeno, jid, 500);
+            await avisarSistema(
+              sock,
+              `🤖 Un sistema automático de otra empresa le está escribiendo al bot\n` +
+              `WhatsApp: +${telefono || jid}\n` +
+              `Mensaje: ${texto.slice(0, 120)}\n\n` +
+              `El bot no le va a contestar. Si molesta, agregar el número a NO_ATENDER en el .env.`
+            );
+            await anotarEvento(jid, 'bot_ajeno', telefono || jid, texto);
+          }
+          continue;
+        }
+
         if (!dentroDeTope(jid, telefono)) {
           console.log(`🛑 Tope horario alcanzado para ${telefono || jid}.`);
           if (!avisadosPorTope.has(jid)) {
@@ -1776,6 +2062,7 @@ async function startBot() {
 
         if (sesion?.bot_paused_until && new Date(sesion.bot_paused_until) > new Date()) {
           console.log(`⏭️ ${telefono || jid}: atendiendo un humano.`);
+          await anotarEntrante(jid, texto);
           continue;
         }
 
@@ -1820,7 +2107,10 @@ async function startBot() {
         const conversando = Date.now() - ultima < CFG.conversacionVivaMs;
         const espera = conversando ? CFG.debounceMs : CFG.esperaRecepcionMs;
         if (!conversando) {
-          console.log(`⌛ ${telefono || jid}: esperando ${Math.round(espera / 60000)} min por recepción.`);
+          const cuanto = espera >= 120000
+            ? `${Math.round(espera / 60000)} min`
+            : `${Math.round(espera / 1000)} s`;
+          console.log(`⌛ ${telefono || jid}: esperando ${cuanto} por recepción.`);
         }
 
         entrada.timer = setTimeout(async () => {
