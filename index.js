@@ -509,6 +509,10 @@ function esRecordatorio(texto) {
   return SENAS_RECORDATORIO.some((re) => re.test(String(texto || '')));
 }
 
+// Los demás avisos de la app de la clínica (No asistió, presupuesto, lista de
+// espera, cumpleaños...). Tampoco son recepción atendiendo. Ver avisos-clinica.js
+const { tipoAviso } = require('./avisos-clinica.js');
+
 // Todos los grupos configurados, para reconocer sus mensajes y sus comandos
 function jidsPropios() {
   return new Set(Object.values(CFG.jids).filter(Boolean));
@@ -892,6 +896,52 @@ function programarAvisoPerdidos(sock) {
   }, 8000);
 }
 
+// Lo que el grupo ve con "bot ayuda"
+const TEXTO_AYUDA =
+  '🤖 Comandos del bot (escríbelos en este grupo)\n\n' +
+  '*Encender y apagar*\n' +
+  '• bot on · bot off: prende o apaga el bot para todos\n' +
+  '• bot estado: si está prendido y el gasto de hoy\n\n' +
+  '*Un paciente*\n' +
+  '• bot responder 569XXXXXXXX: el bot le escribe el saludo con el menú y le vuelve a responder\n' +
+  '• bot disculpa 569XXXXXXXX: lo mismo, pero pidiéndole disculpas por la demora\n' +
+  '• bot pausar 569XXXXXXXX: el bot deja de responderle (para atenderlo ustedes). Se puede poner minutos: bot pausar 569XXXXXXXX 120\n' +
+  '• bot libre 569XXXXXXXX: el bot le vuelve a responder, sin escribirle nada\n' +
+  '• bot pausados: a quién no le está respondiendo ahora\n' +
+  'Varios números se separan con coma.\n\n' +
+  '*Reportes*\n' +
+  '• bot reporte · bot reporte semana\n' +
+  '• bot gasto · bot duraciones · bot grupos';
+
+async function responderEnGrupo(sock, jidGrupo, texto) {
+  const r = await sock.sendMessage(jidGrupo, { text: texto });
+  if (r?.key?.id) recordar(enviadosPorBot, r.key.id);
+}
+
+// "56912345678, 9 8765 4321" → ['56912345678', '56987654321']
+function numerosDe(texto) {
+  return String(texto || '').split(',')
+    .map((x) => x.replace(/\D/gu, ''))
+    .map((n) => (n.length === 9 && n.startsWith('9') ? `56${n}` : n.length === 8 ? `569${n}` : n))
+    .filter((n) => /^\d{10,15}$/.test(n));
+}
+
+// El chat de WhatsApp de un número. Puede ser un @lid que no dice el número,
+// así que primero se busca en las conversaciones guardadas.
+async function jidDeNumero(sock, numero) {
+  try {
+    const { data } = await supabase.from('whatsapp_sessions')
+      .select('phone').eq('telefono', numero)
+      .order('updated_at', { ascending: false }).limit(1);
+    if (data?.[0]?.phone) return data[0].phone;
+  } catch (_) { /* sigue con WhatsApp */ }
+  try {
+    const [r] = await sock.onWhatsApp(numero);
+    if (r?.exists && r.jid) return r.jid;
+  } catch (_) { /* sigue con el formato normal */ }
+  return `${numero}@s.whatsapp.net`;
+}
+
 async function comandoRecepcion(sock, cmd, jidOrigen) {
   if (/reporte/.test(cmd)) {
     const dias = /semana/.test(cmd) ? 7 : 1;
@@ -988,12 +1038,102 @@ async function comandoRecepcion(sock, cmd, jidOrigen) {
     return;
   }
 
-  if (/(off|apagar)/.test(cmd)) {
+  const resto = /^\/?bot\s+(\S+)\s*(.*)$/.exec(cmd) || [];
+  const accion = resto[1] || '';
+  const args = (resto[2] || '').trim();
+
+  if (accion === 'ayuda' || accion === 'comandos') {
+    await responderEnGrupo(sock, jidOrigen, TEXTO_AYUDA);
+    return;
+  }
+
+  // "bot responder 56912345678": le quita la pausa y le escribe el saludo
+  // normal con el menú, sin decirle que hubo un problema.
+  // "bot disculpa 56912345678": lo mismo, pero pidiéndole disculpas por la demora.
+  if (accion === 'responder' || accion === 'disculpa') {
+    const numeros = numerosDe(args);
+    if (!numeros.length) {
+      await responderEnGrupo(sock, jidOrigen, `ℹ️ Falta el número. Ej: bot ${accion} 56912345678`);
+      return;
+    }
+    const hechos = [], fallidos = [];
+    for (const num of numeros) {
+      try {
+        const jid = await jidDeNumero(sock, num);
+        await supabase.rpc('bot_liberar', { p_telefono: num });
+        await supabase.from('whatsapp_sessions').upsert({
+          phone: jid, telefono: num, bot_paused_until: null, updated_at: new Date().toISOString(),
+        });
+        if (accion === 'disculpa') {
+          await enviarAlPaciente(sock, jid,
+            'Hola 😊 Disculpe la demora, su mensaje quedó sin respuesta. Ya estoy aquí para ayudarle.');
+        }
+        await menu.mostrarMenu(sock, { jid, telefono: num });
+        ultimaRespuesta.set(jid, Date.now());
+        hechos.push(num);
+      } catch (err) {
+        console.error(`❌ bot ${accion} ${num}:`, err.message);
+        fallidos.push(`${num} (${err.message})`);
+      }
+    }
+    await responderEnGrupo(sock, jidOrigen,
+      (hechos.length ? `✅ Listo, el bot le escribió a: ${hechos.join(', ')}. Ya le responde normal.` : '') +
+      (fallidos.length ? `${hechos.length ? '\n' : ''}⚠️ No pude escribirle a: ${fallidos.join(', ')}` : ''));
+    return;
+  }
+
+  // "bot pausar 56912345678" o "bot pausar 56912345678 120": el bot deja de
+  // responderle a ese número (recepción lo atiende). Sin minutos, usa PAUSA_HUMANO_MIN.
+  if (accion === 'pausar') {
+    const partes = args.split(/\s+/u).filter(Boolean);
+    const ultimo = partes.at(-1) || '';
+    const minutos = partes.length > 1 && /^\d{1,4}$/.test(ultimo) ? Number(ultimo) : CFG.pausaHumanoMin;
+    const numeros = numerosDe(partes.length > 1 && /^\d{1,4}$/.test(ultimo) ? partes.slice(0, -1).join(' ') : args);
+    if (!numeros.length) {
+      await responderEnGrupo(sock, jidOrigen, 'ℹ️ Falta el número. Ej: bot pausar 56912345678 60');
+      return;
+    }
+    for (const num of numeros) {
+      const jid = await jidDeNumero(sock, num);
+      telefonoDe.set(jid, num);
+      await pausarBot(jid, minutos);
+      try { await menu.borrarFlujo(jid); } catch (_) {}
+    }
+    await responderEnGrupo(sock, jidOrigen,
+      `⏸️ Listo: el bot no le responde a ${numeros.join(', ')} por ${minutos} min. ` +
+      'Para que vuelva antes: bot libre NÚMERO');
+    return;
+  }
+
+  // "bot pausados": a quiénes no les está respondiendo ahora y hasta cuándo
+  if (accion === 'pausados') {
+    const { data, error } = await supabase.from('whatsapp_sessions')
+      .select('phone, telefono, bot_paused_until')
+      .gt('bot_paused_until', new Date().toISOString())
+      .order('bot_paused_until', { ascending: true })
+      .limit(30);
+    if (error) {
+      await responderEnGrupo(sock, jidOrigen, `⚠️ No pude leer las pausas: ${error.message}`);
+      return;
+    }
+    const hora = (t) => new Date(t).toLocaleTimeString('es-CL',
+      { timeZone: 'America/Santiago', hour: '2-digit', minute: '2-digit' });
+    await responderEnGrupo(sock, jidOrigen, data?.length
+      ? `⏸️ El bot no le está respondiendo a ${data.length} número(s):\n` +
+        data.map((d) => `• +${d.telefono || String(d.phone).split('@')[0]} hasta las ${hora(d.bot_paused_until)}`).join('\n') +
+        '\n\nPara liberar uno: bot libre NÚMERO · Para que le escriba: bot responder NÚMERO'
+      : '✅ No hay ningún número pausado: el bot le responde a todos.');
+    return;
+  }
+
+  // Anclados a la palabra completa: "responder" contiene "on" y antes
+  // bastaba eso para prender el bot.
+  if (/^(off|apagar)$/.test(accion)) {
     botEncendido = false;
     await escribirFlag('encendido', 'no');
     await avisarSistema(sock, '🔌 Bot APAGADO. No va a responder a ningún paciente hasta que manden "bot on".');
     console.log('🔌 Apagado por recepción.');
-  } else if (/(on|prender)/.test(cmd)) {
+  } else if (/^(on|prender)$/.test(accion)) {
     botEncendido = true;
     await escribirFlag('encendido', 'si');
     avisoTopeEnviado = false;
@@ -1623,7 +1763,7 @@ async function startBot() {
             msg.message.conversation ||
             msg.message.extendedTextMessage?.text || ''
           ).trim().toLowerCase();
-          if (/^\/?bot\s+(off|on|estado|apagar|prender|grupos|gasto|duraciones?|reporte(\s+semana)?|libre(\s+[\d+\s-]+)?)$/.test(cmd)) {
+          if (/^\/?bot\s+(off|on|estado|apagar|prender|grupos|gasto|duraciones?|reporte(\s+semana)?|ayuda|comandos|pausados|libre(\s+[\d+\s,-]+)?|(responder|disculpa|pausar)\s+[\d+\s,-]+)$/.test(cmd)) {
             await comandoRecepcion(sock, cmd, jid);
           }
           continue;
@@ -1680,6 +1820,26 @@ async function startBot() {
               console.error('⚠️ No se pudo anotar el recordatorio:', err.message);
             }
             console.log(`📣 Recordatorio enviado a ${telefono || jid} (no pausa al bot).`);
+            continue;
+          }
+          // Aviso automático de AureoDent: el paciente lo va a contestar y el
+          // bot tiene que estar disponible, con el contexto del aviso.
+          const aviso = tipoAviso(texto);
+          if (aviso) {
+            // Al historial, como mensaje de la clínica: así la conversación
+            // guardada (y el modo IA, que la lee) sabe qué se le preguntó.
+            try {
+              await supabase.from('whatsapp_messages')
+                .insert({ phone: jid, role: 'assistant', content: texto });
+            } catch (_) { /* da lo mismo si falla */ }
+            if (aviso !== 'otro') {
+              try {
+                await menu.registrarAviso(jid, aviso, texto);
+              } catch (err) {
+                console.error('⚠️ No se pudo anotar el aviso:', err.message);
+              }
+            }
+            console.log(`📣 Aviso automático (${aviso}) enviado a ${telefono || jid} (no pausa al bot).`);
             continue;
           }
           if (botEncendido) {
