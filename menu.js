@@ -767,6 +767,7 @@ function opcionPorTexto(texto, etiquetas, extras = [], esHora = false) {
   if (!lista.length && !sueltas.length) return null;
 
   const crudo = normalizar(texto);
+  if (/(?<!\d)[-−–—]\s*\d/u.test(String(texto || ''))) return null;
   const t = crudo.replace(/[^a-z0-9ñ\s]/gu, ' ').replace(/\s+/g, ' ').trim();
   if (!t || t.length > 70) return null;
 
@@ -2022,6 +2023,11 @@ function crearMenu({ supabase, enviar, avisarRecepcion, avisarAuditoria, pausarB
     const paso = estado?.paso || null;
     const datos = estado?.datos || {};
     const op = opcionElegida(texto);
+    // No interpretar un número negativo como opción positiva.
+    if (paso && paso !== 'datos' && /(?<!\d)[-−–—]\s*\d/u.test(String(texto || '')) && !rutDelTexto(texto)) {
+      await enviar(sock, jid, 'Esa no es una opción válida. Responda con el número de una opción mostrada.');
+      return true;
+    }
 
     // Pide algo que el bot no agenda: lo ve una persona, no se le ofrece otra cosa
     if (op === null && pideOtroServicio(texto)) {

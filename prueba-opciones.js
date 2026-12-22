@@ -177,6 +177,12 @@ t('pregunta de precio', 'cuanto sale un tratamiento de conducto', 'prof', dProf,
 t('duda', 'no se, cual me recomienda', 'prof', dProf, null);
 t('mensaje vacio', '   ', 'prof', dProf, null);
 t('mensaje larguisimo', 'x'.repeat(100), 'prof', dProf, null);
+t('negativo', '-1', 'prof', dProf, null);
+t('negativo con texto', 'opción -1 por favor', 'prof', dProf, null);
+t('negativo entre paréntesis', '(−2)', 'esp', dEsp, null);
+t('negativo con espacio', '- 1', 'hora', dHoras, null);
+t('positivo sigue eligiendo', '1', 'prof', dProf, 1);
+t('negativo entre corchetes', '[-1]', 'prof', dProf, null); t('negativo pegado', 'opción-1', 'prof', dProf, null);
 
 console.log(`\n${ok} bien · ${mal} mal`);
 process.exit(mal ? 1 : 0);

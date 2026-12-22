@@ -97,6 +97,10 @@ function sesion(op = {}) {
     const r = await s.decir('Si otra hora por favor');
     ok(/otra hora con Dra\. Tamara Gómez/.test(r), 'nombre entero ambiguo: gana la que calza con más palabras', r);
   }
+const SEG = AVISOS[3][0].replace('para tu cita', 'para tu cita con el/la Dr(a). TAMARA BELEN GOMEZ HUENCHUAL');
+ok(tipoAviso(SEG) === 'inasistencia' && profesionalDelAviso(SEG) === 'TAMARA BELEN GOMEZ HUENCHUAL', 'Seguimiento: clasifica y extrae profesional');
+const ss = sesion(); await ss.menu.registrarAviso(ss.ctx.jid, tipoAviso(SEG), SEG);
+const rr = await ss.decir('Sí por favor'); ok(/otra hora con Dra\. Tamara Gómez/.test(rr), 'Seguimiento ofrece la misma profesional', rr);
   for (const t of ['si', 'Sí por favor', 'ya', 'dale', 'quiero reagendar', 'me gustaria otra hora', 'ok gracias', 'bueno']) {
     const s = sesion();
     await s.menu.registrarAviso(s.ctx.jid, 'inasistencia', JOHANA);

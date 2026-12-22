@@ -71,6 +71,7 @@ async function recorrer(op, etiqueta) {
     vistos.add(clave);
     pantallas++;
     const estado = ses.guardarEstado();
+    if (paso !== 'datos' && paso !== '(sin flujo)') for (const texto of ['-1', 'opción -1', '(-2)', '− 1', '—1']) { const r = await probar(ses, estado, texto); if (r.error || r.paso !== paso || ses.guardarEstado() !== estado || !r.resp.includes('Esa no es una opción válida')) falla(`negativo:${clave}:${texto}`, `[${etiqueta}] negativo avanzó en ${paso}: ${texto}`, r.resp || r.error); }
 
     // ── 1. nunca contesta vacío ──
     if (!resp.trim()) {
