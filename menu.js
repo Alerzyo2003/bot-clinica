@@ -38,6 +38,8 @@ const MENU_PRINCIPAL =
   '3 · Cambiar mi hora a otro día\n' +
   '4 · Hablar con recepción';
 
+const { profesionalDelAviso } = require('./avisos-clinica.js');
+
 const PIE_VOLVER = '\n\n0 · Volver al menú';
 
 // ───────────────────────────── utilidades ────────────────────────────────────
@@ -1080,7 +1082,19 @@ function crearMenu({ supabase, enviar, avisarRecepcion, avisarAuditoria, pausarB
   // Cuánto se acuerda el bot de dónde iba una conversación. Los pacientes
   // escriben desde el trabajo y se demoran: una hora es más realista que media.
   const minutosFlujo = Number(cfg.minutosFlujo ?? 60);
-  const leer = (jid) => rpc('bot_flujo_leer', { p_phone: jid, p_minutos: minutosFlujo });
+  const leerFlujo = (jid, minutos = minutosFlujo) => rpc('bot_flujo_leer', { p_phone: jid, p_minutos: minutos });
+
+  // Un aviso automático (No asistió, presupuesto...) se contesta cuando el
+  // paciente puede, a veces al otro día. Los pasos del menú se olvidan a la
+  // hora; el aviso dura más, para que su respuesta no caiga en el vacío.
+  const MINUTOS_AVISO = 3 * 24 * 60;
+  async function leer(jid) {
+    const est = await leerFlujo(jid);
+    if (est?.vencido && est.paso_anterior === 'aviso' && Number(est.minutos) <= MINUTOS_AVISO) {
+      return leerFlujo(jid, MINUTOS_AVISO);
+    }
+    return est;
+  }
   const guardar = (jid, paso, datos = {}, intentos = 0) =>
     rpc('bot_flujo_guardar', { p_phone: jid, p_paso: paso, p_datos: datos, p_intentos: intentos });
   const borrar = (jid) => rpc('bot_flujo_borrar', { p_phone: jid });
@@ -1102,6 +1116,118 @@ function crearMenu({ supabase, enviar, avisarRecepcion, avisarAuditoria, pausarB
   async function mostrarMenu(sock, ctx) {
     await guardar(ctx.jid, 'menu');
     await enviar(sock, ctx.jid, MENU_PRINCIPAL);
+  }
+
+  // ── avisos automáticos que manda recepción desde el número del bot ──
+  //
+  // index.js llama a esto cuando sale del número un aviso de AureoDent. Se
+  // guarda de qué era el aviso, para entender la respuesta del paciente
+  // ("sí, otra hora por favor") en vez de mostrarle el menú como si nada.
+  async function registrarAviso(jid, tipo, texto) {
+    await guardar(jid, 'aviso', {
+      tipo,
+      profesional_texto: tipo === 'inasistencia' ? profesionalDelAviso(texto) : null,
+    });
+  }
+
+  // "No, gracias" / "después veo": no quiere hora ahora
+  function rechazaAviso(texto) {
+    const t = limpiarParaIntencion(texto);
+    if (!t || t.length > 80) return false;
+    return /^(no+|nop|no gracias|mejor no|negativo|ahora no|por ahora no|todavia no)\b/u.test(t)
+        || /\b(despues (le|les|te)? ?(escribo|aviso|veo)|mas adelante|yo (le|les|te) aviso|yo (le|les|te) escribo|no por ahora)\b/u.test(t);
+  }
+
+  // "Sí", "si otra hora por favor", "quiero reagendar", "ya", "dale"
+  function aceptaAviso(texto) {
+    const t = limpiarParaIntencion(texto);
+    if (!t || t.length > 120) return false;
+    if (rechazaAviso(texto)) return false;
+    if (respuestaSiNo(texto) === 'si' || esConfirmacion(texto)) return true;
+    return /^(si+|sip|sipo|claro|ya|ok|okey|dale|bueno|perfecto|por favor|porfa|porfavor|de acuerdo|me parece|bueno ya)\b/u.test(t)
+        || /\b(otra hora|nueva hora|una hora|reagend|agend|reprogram|cambiar la hora|buscar hora|busqu|me interesa|quiero)\w*/u.test(t);
+  }
+
+  // El aviso trae el nombre completo ("TAMARA BELEN GOMEZ HUENCHUAL"). Con el
+  // nombre entero la base a veces no responde, porque un segundo nombre puede
+  // calzar con el apellido de otra persona ("BELEN" con la Dra. Leal). Por eso,
+  // si no sale con todo, se pregunta palabra por palabra y gana la persona que
+  // calza con más palabras.
+  async function profesionalPorNombreCompleto(nombre) {
+    const entero = await rpc('bot_profesional_por_texto', { p_texto: nombre });
+    if (entero?.profesional_user_id) return entero.profesional_user_id;
+    const palabras = [...new Set(normalizar(nombre).split(/[^a-zñ]+/u).filter((w) => w.length >= 5))];
+    const votos = new Map();
+    for (const w of palabras) {
+      const r = await rpc('bot_profesional_por_texto', { p_texto: w }).catch(() => null);
+      if (r?.profesional_user_id) votos.set(r.profesional_user_id, (votos.get(r.profesional_user_id) || 0) + 1);
+    }
+    const orden = [...votos.entries()].sort((a, b) => b[1] - a[1]);
+    if (orden.length && orden[0][1] >= 2 && (orden.length === 1 || orden[0][1] > orden[1][1])) return orden[0][0];
+    return null;
+  }
+
+  // El paciente quiere otra hora: con el mismo profesional si se puede
+  async function ofrecerHoraPorAviso(sock, ctx, datos) {
+    const { jid } = ctx;
+    let prof = null;
+    if (datos.profesional_texto) {
+      try {
+        const id = await profesionalPorNombreCompleto(datos.profesional_texto);
+        if (id) {
+          const catalogo = await rpc('bot_menu_todos', {}) || [];
+          prof = catalogo.find((c) => c.profesional_user_id === id) || null;
+        }
+      } catch (err) {
+        console.error('⚠️ No se pudo ubicar al profesional del aviso:', err.message);
+      }
+    }
+    await anotar(jid, 'responde_aviso', `${datos.tipo || 'aviso'}${prof ? ' · ' + prof.nombre_mostrar : ''}`, null);
+    if (prof) {
+      await enviar(sock, jid, `¡Claro! Le busco otra hora con ${prof.nombre_mostrar} 😊`);
+      return pasoDias(sock, ctx, {
+        especialidad: prof.especialidad,
+        profesional: { id: prof.profesional_user_id, nombre: prof.nombre_mostrar, dias: prof.dias },
+      });
+    }
+    await enviar(sock, jid, '¡Claro! Le busco una hora 😊');
+    return pasoEspecialidades(sock, ctx);
+  }
+
+  // Respuesta a un aviso. Devuelve false si no tiene que ver con el aviso, y
+  // entonces se atiende como cualquier otro mensaje.
+  async function responderAviso(sock, ctx, texto, datos, op) {
+    const { jid } = ctx;
+    if (op !== null) return false;   // apretó un número: va al menú normal
+
+    if (datos.tipo === 'hora_liberada') {
+      if (rechazaAviso(texto)) {
+        await borrar(jid);
+        await enviar(sock, jid, 'Perfecto, no se preocupe 😊 Cualquier cosa, escríbanos por aquí.');
+        return true;
+      }
+      if (aceptaAviso(texto)) {
+        await derivar(sock, ctx,
+          '⏱️ Quiere la hora liberada que se le ofreció (lista de espera). Confirmarle rápido', texto);
+        return true;
+      }
+      return false;
+    }
+
+    if (datos.tipo === 'inasistencia' || datos.tipo === 'ofrece_hora') {
+      if (rechazaAviso(texto)) {
+        await borrar(jid);
+        await enviar(sock, jid,
+          'Perfecto, no se preocupe 😊 Cuando quiera tomar una hora, escríbanos por aquí.');
+        await anotar(jid, 'responde_aviso', `${datos.tipo} · no quiere hora ahora`, texto);
+        return true;
+      }
+      if (aceptaAviso(texto)) {
+        await ofrecerHoraPorAviso(sock, ctx, datos);
+        return true;
+      }
+    }
+    return false;
   }
 
   // Identifica al paciente; si el número tiene varias fichas pide el RUT
@@ -2005,6 +2131,14 @@ function crearMenu({ supabase, enviar, avisarRecepcion, avisarAuditoria, pausarB
   async function manejarResto(sock, ctx, texto, estado, paso, datos, op) {
     const { jid } = ctx;
 
+    // Respuesta a un aviso automático (No asistió, presupuesto, lista de espera)
+    if (paso === 'aviso') {
+      if (await responderAviso(sock, ctx, texto, datos, op)) return true;
+      // No tenía que ver con el aviso: se atiende como un chat nuevo
+      await borrar(jid);
+      return manejarResto(sock, ctx, texto, null, null, {}, op);
+    }
+
     // Respuesta a un recordatorio de cita. Va ANTES de la despedida porque
     // "listo", "dale" y "ok" sirven para las dos cosas.
     if (op === null && (!paso || paso === 'menu') &&
@@ -2598,7 +2732,7 @@ function crearMenu({ supabase, enviar, avisarRecepcion, avisarAuditoria, pausarB
     }
   }
 
-  return { manejar, mostrarMenu, derivar, borrarFlujo: borrar };
+  return { manejar, mostrarMenu, derivar, registrarAviso, borrarFlujo: borrar };
 }
 
 module.exports = {

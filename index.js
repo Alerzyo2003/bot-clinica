@@ -557,7 +557,12 @@ async function ejecutarTool(sock, nombre, input, ctx) {
 // Los recordatorios automáticos salen del mismo número que el bot. Se
 // reconocen por su texto para no confundirlos con recepción atendiendo.
 // Reconoce los mensajes que salen de la app de la clínica (ver ese archivo)
-const { esRecordatorio, esBotAjeno } = require('./mensajes-clinica.js');
+const { esRecordatorio, esBotAjeno, sinTildes } = require('./mensajes-clinica.js');
+// Qué clase de aviso es (No asistió, presupuesto, lista de espera...), para
+// entender lo que el paciente responde. Ver avisos-clinica.js
+const { tipoAviso } = require('./avisos-clinica.js');
+// Los recordatorios de cita tienen su propio camino (confirmar / no puedo)
+const ES_RECORDATORIO_CITA = /recordar tu cita|confirma tu asistencia|recordatorio de (tu |su )?(cita|hora)|clinicadignidad\.cl\/confirmar|confirmar-cita-dignidad/i;
 
 // Todos los grupos configurados, para reconocer sus mensajes y sus comandos
 function jidsPropios() {
@@ -979,6 +984,75 @@ function programarAvisoPerdidos(sock) {
   }, 8000);
 }
 
+// El chat de WhatsApp de un número, para escribirle desde un comando.
+// El paciente puede estar guardado con un jid @lid, porque WhatsApp ya no
+// siempre entrega el teléfono. Si lo tenemos, se usa ese: así el menú, la
+// pausa y el paso quedan colgando del MISMO jid con el que va a contestar.
+// Devuelve null si el número no tiene WhatsApp (y avisa al grupo de sistema).
+async function jidDeNumero(sock, numero) {
+  try {
+    const { data } = await supabase.from('whatsapp_sessions')
+      .select('phone').eq('telefono', numero).limit(1);
+    if (data?.[0]?.phone) return data[0].phone;
+  } catch (_) { /* se resuelve abajo */ }
+  // Si no está en la base, el mapeo número→lid lo tiene el propio Baileys.
+  // onWhatsApp NO sirve para esto: en baileys 7.1.1 devuelve {jid, exists}
+  // sin el lid, y la respuesta del paciente entra por su @lid.
+  try {
+    const lid = await sock.signalRepository?.lidMapping
+      ?.getLIDForPN(`${numero}@s.whatsapp.net`);
+    if (lid) return lid;
+  } catch (err) {
+    console.error(`⚠️ lidMapping ${numero}:`, err.message);
+  }
+  // Último recurso: si nunca ha escrito, no hay lid que buscar y el número
+  // sirve igual para abrir la conversación.
+  try {
+    const r = await sock.onWhatsApp(`${numero}@s.whatsapp.net`);
+    const hit = Array.isArray(r) ? r[0] : null;
+    if (hit && hit.exists === false) {
+      await avisarSistema(sock, `⚠️ +${numero} no tiene WhatsApp.`);
+      return null;
+    }
+    return hit?.jid || `${numero}@s.whatsapp.net`;
+  } catch (err) {
+    console.error(`⚠️ onWhatsApp ${numero}:`, err.message);
+    return `${numero}@s.whatsapp.net`;
+  }
+}
+
+// "56912345678, 9 8765 4321" → números válidos y los que no se entendieron.
+// Dos números separados por espacio se pegan en uno de 22 dígitos: así se
+// cae con un aviso claro, y no se le escribe a un número inventado.
+function numerosDe(texto) {
+  const crudos = (String(texto || '').match(/[\d+][\d\s+-]*/gu) || [])
+    .map((n) => n.replace(/\D/gu, '')).filter(Boolean);
+  const numeros = [], malos = [];
+  for (const n of crudos) {
+    if (/^9\d{8}$/u.test(n)) numeros.push(`56${n}`);
+    else if (n.length >= 10 && n.length <= 13) numeros.push(n);
+    else malos.push(n);
+  }
+  return { numeros: [...new Set(numeros)], malos };
+}
+
+// Lo que el grupo ve con "bot ayuda"
+const TEXTO_AYUDA =
+  '🤖 Comandos del bot (se escriben en el grupo)\n\n' +
+  '*Encender y apagar*\n' +
+  '• bot on · bot off: prende o apaga el bot para todos\n' +
+  '• bot estado: si está prendido y el gasto de hoy\n\n' +
+  '*Un paciente*\n' +
+  '• bot responder 569XXXXXXXX: le escribe el saludo con el menú y le vuelve a responder\n' +
+  '• bot disculpa 569XXXXXXXX: lo mismo, pidiéndole disculpas por la demora\n' +
+  '• bot pausar 569XXXXXXXX: deja de responderle para que lo atiendan ustedes. Con minutos: bot pausar 569XXXXXXXX 120\n' +
+  '• bot libre 569XXXXXXXX: le vuelve a responder, sin escribirle nada\n' +
+  '• bot pausados: a quién no le está respondiendo ahora\n' +
+  'Varios números se separan con coma.\n\n' +
+  '*Reportes*\n' +
+  '• bot reporte · bot reporte semana\n' +
+  '• bot gasto · bot duraciones · bot grupos';
+
 async function comandoRecepcion(sock, cmd, jidOrigen) {
   if (/reporte/.test(cmd)) {
     const dias = /semana/.test(cmd) ? 7 : 1;
@@ -1054,30 +1128,20 @@ async function comandoRecepcion(sock, cmd, jidOrigen) {
   // bot estaba caído: la ventana de rescate son 10 minutos, y a los más viejos
   // el bot no les contesta solo (un menú llegando 2 horas tarde confunde más
   // que ayudar). Acepta varios números separados por coma o espacio.
-  const responder = /^\/?bot\s+responder\s+(.+)$/.exec(cmd);
+  // "bot responder" le escribe el saludo normal con el menú, sin hablar de
+  // problemas. "bot disculpa" es el de antes: le pide disculpas por la demora.
+  const responder = /^\/?bot\s+(responder|disculpa)\s+(.+)$/.exec(cmd);
   if (responder) {
-    // Se valida el largo en vez de aceptar cualquier cosa con dígitos. Dos
-    // números separados por espacio se pegan en uno solo de 22 dígitos: así se
-    // cae con un aviso claro, y no le escribe a un número inventado.
-    const crudos = (responder[1].match(/[\d+][\d\s+-]*/gu) || [])
-      .map((n) => n.replace(/\D/gu, ''))
-      .filter(Boolean);
-    const numeros = [];
-    const malos = [];
-    for (const n of crudos) {
-      if (/^9\d{8}$/u.test(n)) numeros.push(`56${n}`);        // lo escribió sin el 56
-      else if (n.length >= 10 && n.length <= 13) numeros.push(n);
-      else malos.push(n);
-    }
-    const unicos = [...new Set(numeros)];
+    const conDisculpa = responder[1] === 'disculpa';
+    const { numeros: unicos, malos } = numerosDe(responder[2]);
     if (malos.length) {
       await avisarSistema(sock,
         `⚠️ No entendí ${malos.length === 1 ? 'este número' : 'estos números'}: ${malos.join(', ')}\n` +
-        'Sepárelos con coma: bot responder 56912345678, 56987654321');
+        `Sepárelos con coma: bot ${responder[1]} 56912345678, 56987654321`);
       return;
     }
     if (!unicos.length) {
-      await avisarSistema(sock, 'ℹ️ Uso: bot responder 56912345678');
+      await avisarSistema(sock, `ℹ️ Uso: bot ${responder[1]} 56912345678`);
       return;
     }
     for (const numero of unicos) {
@@ -1085,66 +1149,85 @@ async function comandoRecepcion(sock, cmd, jidOrigen) {
       // siempre entrega el teléfono. Si lo tenemos, se usa ese: así el menú, la
       // pausa y el paso quedan colgando del MISMO jid con el que va a contestar.
       // Si no, se manda al número y su respuesta entra como conversación nueva.
-      let jid = null;
-      try {
-        const { data } = await supabase.from('whatsapp_sessions')
-          .select('phone').eq('telefono', numero).limit(1);
-        if (data?.[0]?.phone) jid = data[0].phone;
-      } catch (_) { /* se resuelve abajo */ }
-      // Si no está en la base, se le pregunta a WhatsApp cuál es su jid. Sin
-      // esto el menú se mandaba a <numero>@s.whatsapp.net y el paso quedaba
-      // guardado ahí, pero la respuesta del paciente entra por su @lid: el
-      // "1" caía en una conversación sin paso y volvía a salir el menú.
-      if (!jid) {
-        // onWhatsApp NO sirve para esto: en baileys 7.1.1 devuelve {jid, exists}
-        // sin el lid. El mapeo número→lid lo tiene el propio Baileys aquí.
-        try {
-          const lid = await sock.signalRepository?.lidMapping
-            ?.getLIDForPN(`${numero}@s.whatsapp.net`);
-          if (lid) jid = lid;
-        } catch (err) {
-          console.error(`⚠️ lidMapping ${numero}:`, err.message);
-        }
-      }
-      // Último recurso: si nunca ha escrito, no hay lid que buscar y el número
-      // sirve igual para abrir la conversación.
-      if (!jid) {
-        try {
-          const r = await sock.onWhatsApp(`${numero}@s.whatsapp.net`);
-          const hit = Array.isArray(r) ? r[0] : null;
-          if (hit && hit.exists === false) {
-            await avisarSistema(sock, `⚠️ +${numero} no tiene WhatsApp.`);
-            continue;
-          }
-          jid = hit?.jid || `${numero}@s.whatsapp.net`;
-        } catch (err) {
-          console.error(`⚠️ onWhatsApp ${numero}:`, err.message);
-          jid = `${numero}@s.whatsapp.net`;
-        }
-      }
-
+      const jid = await jidDeNumero(sock, numero);
+      if (!jid) continue;
       try {
         // Sin esto el bot manda el menú y después ignora la respuesta, porque la
         // conversación sigue pausada. Pasó antes y es difícil de ver.
         await supabase.rpc('bot_liberar', { p_telefono: numero });
 
-        await enviarAlPaciente(sock, jid,
-          'Disculpe la demora 🙏 Tuvimos un problema técnico y su mensaje no me llegó a tiempo.\n\n' +
-          MENU_PRINCIPAL);
+        await enviarAlPaciente(sock, jid, conDisculpa
+          ? 'Disculpe la demora 🙏 Tuvimos un problema técnico y su mensaje no me llegó a tiempo.\n\n' + MENU_PRINCIPAL
+          : MENU_PRINCIPAL);
 
         // Queda parado en el menú, para que su "1" se lea como opción del menú
         // y no como texto suelto que terminaría derivado a recepción.
         await supabase.rpc('bot_flujo_guardar',
           { p_phone: jid, p_paso: 'menu', p_datos: {}, p_intentos: 0 });
+        ultimaRespuesta.set(jid, Date.now());
 
-        await anotarEvento(jid, 'respuesta_manual', `bot responder · ${numero}`, null);
+        await anotarEvento(jid, 'respuesta_manual', `bot ${responder[1]} · ${numero}`, null);
         await avisarSistema(sock, `✅ Le escribí a +${numero}. Quedó en el menú esperando que elija.`);
-        console.log(`✉️ bot responder ${numero} → ${jid}`);
+        console.log(`✉️ bot ${responder[1]} ${numero} → ${jid}`);
       } catch (err) {
         await avisarSistema(sock, `⚠️ No pude escribirle a +${numero}: ${err.message}`);
-        console.error(`⚠️ bot responder ${numero}:`, err.message);
+        console.error(`⚠️ bot ${responder[1]} ${numero}:`, err.message);
       }
     }
+    return;
+  }
+  if (/^\/?bot\s+(ayuda|comandos)$/u.test(cmd)) {
+    const r = await sock.sendMessage(jidOrigen, { text: TEXTO_AYUDA });
+    if (r?.key?.id) recordar(enviadosPorBot, r.key.id);
+    return;
+  }
+
+  // "bot pausar 56912345678" o "bot pausar 56912345678 120": el bot deja de
+  // responderle a ese número para que lo atienda recepción. Sin minutos, usa
+  // PAUSA_HUMANO_MIN.
+  const pausar = /^\/?bot\s+pausar\s+(.+?)(?:\s+(\d{1,4}))?$/u.exec(cmd);
+  if (pausar) {
+    const minutos = pausar[2] ? Number(pausar[2]) : CFG.pausaHumanoMin;
+    const { numeros, malos } = numerosDe(pausar[1]);
+    if (malos.length || !numeros.length) {
+      await avisarSistema(sock, 'ℹ️ Uso: bot pausar 56912345678 (o bot pausar 56912345678 120 para 120 min)');
+      return;
+    }
+    for (const numero of numeros) {
+      const jid = await jidDeNumero(sock, numero);
+      if (!jid) continue;
+      telefonoDe.set(jid, numero);
+      await pausarBot(jid, minutos);
+      try { await menu.borrarFlujo(jid); } catch (_) {}
+      await anotarEvento(jid, 'pausa_manual', `bot pausar · ${numero} · ${minutos} min`, null);
+    }
+    await avisarSistema(sock,
+      `⏸️ Listo: el bot no le responde a ${numeros.map((n) => '+' + n).join(', ')} por ${minutos} min. ` +
+      'Para que vuelva antes: bot libre NÚMERO');
+    return;
+  }
+
+  // "bot pausados": a quiénes no les está respondiendo ahora y hasta cuándo
+  if (/^\/?bot\s+pausados$/u.test(cmd)) {
+    const { data, error } = await supabase.from('whatsapp_sessions')
+      .select('phone, telefono, bot_paused_until')
+      .gt('bot_paused_until', new Date().toISOString())
+      .order('bot_paused_until', { ascending: true })
+      .limit(30);
+    let texto;
+    if (error) {
+      texto = `⚠️ No pude leer las pausas: ${error.message}`;
+    } else if (!data?.length) {
+      texto = '✅ No hay ningún número pausado: el bot le responde a todos.';
+    } else {
+      const hora = (t) => new Date(t).toLocaleTimeString('es-CL',
+        { timeZone: 'America/Santiago', hour: '2-digit', minute: '2-digit' });
+      texto = `⏸️ El bot no le está respondiendo a ${data.length} número(s):\n` +
+        data.map((d) => `• +${d.telefono || String(d.phone).split('@')[0]} hasta las ${hora(d.bot_paused_until)}`).join('\n') +
+        '\n\nPara liberar uno: bot libre NÚMERO · Para que le escriba: bot responder NÚMERO';
+    }
+    const r = await sock.sendMessage(jidOrigen, { text: texto });
+    if (r?.key?.id) recordar(enviadosPorBot, r.key.id);
     return;
   }
 
@@ -1872,7 +1955,7 @@ async function startBot() {
             msg.message.conversation ||
             msg.message.extendedTextMessage?.text || ''
           ).trim().toLowerCase();
-          if (/^\/?bot\s+(off|on|estado|apagar|prender|grupos|gasto|duraciones?|reporte(\s+semana)?|libre(\s+[\d+\s-]+)?|responder\s+[\d+\s,-]+)$/.test(cmd)) {
+          if (/^\/?bot\s+(off|on|estado|apagar|prender|grupos|gasto|duraciones?|reporte(\s+semana)?|ayuda|comandos|pausados|libre(\s+[\d+\s-]+)?|(responder|disculpa|pausar)\s+[\d+\s,-]+)$/.test(cmd)) {
             await comandoRecepcion(sock, cmd, jid);
           }
           continue;
@@ -1932,7 +2015,20 @@ async function startBot() {
             .then(({ error }) => { if (error) console.error('⚠️ No se guardó:', error.message); })
             .catch(() => {});
 
-          if (esRecordatorio(texto)) {
+          // Aviso que espera respuesta (No asistió, presupuesto, hora liberada):
+          // se anota de qué era, para que el "sí, otra hora" del paciente se
+          // entienda. No pausa al bot.
+          const aviso = tipoAviso(texto);
+          if (aviso && aviso !== 'otro' && !ES_RECORDATORIO_CITA.test(sinTildes(texto))) {
+            try {
+              await menu.registrarAviso(jid, aviso, texto);
+            } catch (err) {
+              console.error('⚠️ No se pudo anotar el aviso:', err.message);
+            }
+            console.log(`📣 Aviso automático (${aviso}) a ${telefono || jid} (no pausa al bot).`);
+            continue;
+          }
+          if (esRecordatorio(texto) || aviso) {
             try {
               await supabase.rpc('bot_marcar_recordatorio', { p_phone: jid });
             } catch (err) {
